@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      3.3
+// @version      3.4
 // @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage). Includes a forced self-update watchdog.
 // @match        https://logistics.amazon.co.uk/*
 // @match        https://logistics.azon.co.uk/*
@@ -12,8 +12,8 @@
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
 // @connect      raw.githubusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.3
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.3
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.4
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.4
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
@@ -639,6 +639,19 @@
       countEl = document.createElement('span');
       countEl.style.marginLeft = 'auto';
       bar.appendChild(countEl);
+
+      // small credit badge (styled like the "Next Automatic Update In" box: light box, dark border, bold text, rounded bottom-left)
+      const credit = document.createElement('div');
+      const ver = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '';
+      credit.textContent = 'Made by Akshay (akparaks)';
+      credit.title = 'Dwell Board filters' + (ver ? ' v' + ver : '');
+      Object.assign(credit.style, {
+        background: '#f4f4f4', color: '#111', border: '1px solid #555',
+        borderRadius: '2px 2px 2px 12px', padding: '2px 9px 2px 8px',
+        font: 'bold 11px "Amazon Ember", Arial, sans-serif', whiteSpace: 'nowrap',
+        userSelect: 'none'
+      });
+      bar.appendChild(credit);
 
       const x = document.createElement('button');
       x.type = 'button';

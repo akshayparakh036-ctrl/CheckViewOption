@@ -3,7 +3,7 @@
 // @namespace    https://tampermonkey.net/
 // @version      2.1
 // @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage).
-// @match        *://*/*
+// @match        *://logistics.amazon.co.uk/station/dashboard/dwell*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==

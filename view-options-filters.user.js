@@ -1,10 +1,17 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      2.1
-// @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage).
-// @match        *://logistics.amazon.co.uk/station/dashboard/dwell*
-// @grant        none
+// @version      2.2
+// @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage). Includes a forced self-update watchdog.
+// @match        *://*/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
+// @grant        GM_notification
+// @grant        GM_registerMenuCommand
+// @connect      raw.githubusercontent.com
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=2.2
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=2.2
+// @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -31,6 +38,68 @@
       parentOrigin === 'https://' + TOP_HOST ||
       (document.referrer || '').startsWith('https://' + TOP_HOST));
   if (!IS_TOP && !IS_WORKER) return;   // every other site / frame: do nothing
+
+  /* ---------------- UPDATE WATCHDOG (main page only, so it runs once) ---------------- */
+  // Raw GitHub URL of this script (same as @downloadURL, without ?v=...)
+  const SCRIPT_URL = 'https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js';
+  let lastPrompted = '';   // last remote version we already opened the installer for
+
+  function versionParts(v) {
+    return String(v).split(/[.\-_]/).map(p => {
+      const n = parseInt(p, 10);
+      return Number.isFinite(n) ? n : 0;
+    });
+  }
+  function isNewerVersion(remote, current) {
+    const a = versionParts(remote), b = versionParts(current);
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      const x = a[i] || 0, y = b[i] || 0;
+      if (x > y) return true;
+      if (x < y) return false;
+    }
+    return false;
+  }
+
+  // Forced update check: on load, every 30 seconds, whenever the tab regains focus,
+  // and from the Tampermonkey menu. A unique ?check= value on every request bypasses GitHub's raw cache.
+  function checkForUpdate(force) {
+    if (typeof GM_xmlhttpRequest !== 'function' || typeof GM_openInTab !== 'function') return;
+    const current = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0';
+    GM_xmlhttpRequest({
+      method: 'GET',
+      url: SCRIPT_URL + '?check=' + Date.now(),
+      headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
+      timeout: 10000,
+      onload: function (res) {
+        if (!res || res.status !== 200 || !res.responseText) return;
+        const m = res.responseText.match(/^\/\/ @version\s+(\S+)/m);
+        if (!m) return;
+        const remote = m[1];
+        if (!isNewerVersion(remote, current)) return;
+        if (remote === lastPrompted && !force) return;   // already prompted for this version
+        lastPrompted = remote;
+        const message = 'New version ' + remote + ' found (installed ' + current + '). Opening the installer.';
+        console.log('[Dwell filters updater] ' + message);
+        if (typeof GM_notification === 'function') {
+          GM_notification({ title: 'Dwell Board filters update', text: message, timeout: 8000 });
+        }
+        GM_openInTab(SCRIPT_URL + '?v=' + encodeURIComponent(remote), { active: true });
+      },
+      onerror: function () {},
+      ontimeout: function () {}
+    });
+  }
+
+  if (IS_TOP) {
+    checkForUpdate();
+    setInterval(() => checkForUpdate(), 30 * 1000);
+    window.addEventListener('focus', () => checkForUpdate());
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+    if (typeof GM_registerMenuCommand === 'function') {
+      GM_registerMenuCommand('Force Dwell filters update check', () => checkForUpdate(true));
+    }
+  }
 
   /* ---------------- SHARED HELPERS ---------------- */
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -71,7 +140,7 @@
     const toast = (msg, ms) => post({ type: 'toast', msg, ms });
 
     window.addEventListener('message', e => {
-      if (e.source !== window.parent) return;
+      if (e.source !== window.parent && e.origin !== 'https://' + TOP_HOST) return;
       const d = e.data;
       if (!d || !d[TAG]) return;
       if (d.type === 'hello') post({ type: 'ready' });
@@ -351,7 +420,8 @@
     }
 
     window.addEventListener('message', e => {
-      if (!frames().some(f => f.contentWindow === e.source)) return;
+      if (!frames().some(f => f.contentWindow === e.source) &&
+          !(e.origin || '').endsWith(FRAME_HOST_SUFFIX)) return;
       const d = e.data;
       if (!d || !d[TAG]) return;
       gotReply = true;

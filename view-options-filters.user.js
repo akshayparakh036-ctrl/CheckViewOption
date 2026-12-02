@@ -3,8 +3,7 @@
 // @namespace    https://tampermonkey.net/
 // @version      2.1
 // @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage).
-// @match        https://logistics.amazon.co.uk/*
-// @match        https://*.last-mile.amazon.dev/*
+// @match        *://*/*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
@@ -14,7 +13,7 @@
 
   /* ---------------- CONFIG ---------------- */
   const TOP_HOST = 'logistics.amazon.co.uk';            // main page (dot + filter bar)
-  const FRAME_HOST_SUFFIX = '.last-mile.amazon.dev';    // iframe with the table
+  const FRAME_HOST_SUFFIX = '.last-mile.azon.dev';    // iframe with the table
   const TAG = '__tmv2';
   const COLUMNS_TO_ENABLE = [
     'State', 'Route Code', 'Last Scan By', 'Cluster', 'Aisle',
@@ -26,8 +25,12 @@
   const VIEW_OPTIONS_TEXT = 'view options';
 
   const IS_TOP = window === window.top && location.hostname === TOP_HOST;
-  const IS_WORKER = window !== window.top && location.hostname.endsWith(FRAME_HOST_SUFFIX);
-  if (!IS_TOP && !IS_WORKER) return;   // e.g. the chatbot iframe on the main host
+  const parentOrigin = (location.ancestorOrigins && location.ancestorOrigins[0]) || '';
+  const IS_WORKER = window !== window.top && location.hostname !== TOP_HOST &&
+    (location.hostname.endsWith(FRAME_HOST_SUFFIX) ||
+      parentOrigin === 'https://' + TOP_HOST ||
+      (document.referrer || '').startsWith('https://' + TOP_HOST));
+  if (!IS_TOP && !IS_WORKER) return;   // every other site / frame: do nothing
 
   /* ---------------- SHARED HELPERS ---------------- */
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -56,7 +59,6 @@
    *  WORKER  (runs inside the table iframe: no UI, does all DOM work)
    * ===================================================================== */
   function worker() {
-    const TOP_ORIGIN = 'https://' + TOP_HOST;
     const filters = {};
     FILTER_COLUMNS.forEach(c => (filters[c] = new Set()));
     let active = false, running = false, lastDebug = '';
@@ -64,12 +66,12 @@
     const origDisplay = new WeakMap();
 
     const post = msg => {
-      try { window.parent.postMessage(Object.assign({ [TAG]: 1 }, msg), TOP_ORIGIN); } catch (e) { /* ignore */ }
+      try { window.parent.postMessage(Object.assign({ [TAG]: 1 }, msg), '*'); } catch (e) { /* ignore */ }
     };
     const toast = (msg, ms) => post({ type: 'toast', msg, ms });
 
     window.addEventListener('message', e => {
-      if (e.origin !== TOP_ORIGIN) return;
+      if (e.source !== window.parent) return;
       const d = e.data;
       if (!d || !d[TAG]) return;
       if (d.type === 'hello') post({ type: 'ready' });
@@ -80,6 +82,16 @@
       } else if (d.type === 'refresh') sync();
     });
     post({ type: 'ready' });
+
+    // tiny marker so you can SEE the script is running inside the table frame
+    const mark = document.createElement('div');
+    mark.title = 'Dot/filter script is running in this frame';
+    Object.assign(mark.style, {
+      position: 'fixed', left: '4px', bottom: '4px', width: '8px', height: '8px',
+      borderRadius: '50%', background: '#8a2be2', opacity: '.6',
+      zIndex: 2147483647, pointerEvents: 'none'
+    });
+    document.body.appendChild(mark);
 
     /* ---- find things ---- */
     function findViewOptionsBtn() {
@@ -328,21 +340,18 @@
     let bar, countEl;
 
     /* ---- messaging ---- */
-    const findFrame = () =>
-      document.querySelector('iframe#DwellMeridianBlock') ||
-      [...document.querySelectorAll('iframe')].find(f => (f.src || '').includes(FRAME_HOST_SUFFIX));
+    const frames = () => [...document.querySelectorAll('iframe')].filter(f => f.contentWindow);
 
     function toWorker(msg) {
-      const f = findFrame();
-      if (!f || !f.contentWindow) return false;
-      let origin;
-      try { origin = new URL(f.src).origin; } catch (e) { return false; }
-      f.contentWindow.postMessage(Object.assign({ [TAG]: 1 }, msg), origin);
-      return true;
+      const list = frames();
+      list.forEach(f => {
+        try { f.contentWindow.postMessage(Object.assign({ [TAG]: 1 }, msg), '*'); } catch (e) { /* ignore */ }
+      });
+      return list.length > 0;
     }
 
     window.addEventListener('message', e => {
-      if (!e.origin.endsWith(FRAME_HOST_SUFFIX)) return;
+      if (!frames().some(f => f.contentWindow === e.source)) return;
       const d = e.data;
       if (!d || !d[TAG]) return;
       gotReply = true;
@@ -388,7 +397,12 @@
       gotReply = false;
       clearTimeout(noReplyTimer);
       noReplyTimer = setTimeout(() => {
-        if (!gotReply) toast('The table frame did not answer. Reload the page and make sure only this one script is enabled in Tampermonkey (it must run on logistics.azon.co.uk AND *.last-mile.azon.dev).', 10000);
+        if (!gotReply) {
+          const hosts = frames().map(f => { try { return new URL(f.src).host; } catch (e) { return '?'; } });
+          toast('The table frame did not answer. Iframes on this page: ' + (hosts.join(', ') || 'none') +
+            '. When the script runs inside the table frame, a tiny purple dot shows at the frame\'s bottom-left corner. ' +
+            'If it is missing, Tampermonkey did not inject the script into the frame.', 14000);
+        }
       }, 6000);
     });
     document.body.appendChild(dot);

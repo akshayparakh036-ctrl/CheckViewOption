@@ -1,16 +1,17 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      3
+// @version      3.1
 // @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage). Includes a forced self-update watchdog.
-// @match        *://logistics.amazon.co.uk/station/dashboard/dwell/*
+// @match        https://logistics.amazon.co.uk/station/dashboard/dwell*
+// @match        https://*.last-mile.amazon.dev/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_openInTab
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
 // @connect      raw.githubusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.1
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.1
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
@@ -43,6 +44,12 @@
   // Raw GitHub URL of this script (same as @downloadURL, without ?v=...)
   const SCRIPT_URL = 'https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js';
   let lastPrompted = '';   // last remote version we already opened the installer for
+  let lastErr = '';        // last update-check error shown (avoids repeating it every 30s)
+  let uiToast = null;      // set by the main-page UI once it exists
+  function say(msg, ms) {
+    console.log('[Dwell filters updater] ' + msg);
+    if (uiToast) uiToast(msg, ms || 8000);
+  }
 
   function versionParts(v) {
     return String(v).split(/[.\-_]/).map(p => {
@@ -64,30 +71,46 @@
   // Forced update check: on load, every 30 seconds, whenever the tab regains focus,
   // and from the Tampermonkey menu. A unique ?check= value on every request bypasses GitHub's raw cache.
   function checkForUpdate(force) {
-    if (typeof GM_xmlhttpRequest !== 'function' || typeof GM_openInTab !== 'function') return;
+    if (typeof GM_xmlhttpRequest !== 'function' || typeof GM_openInTab !== 'function') {
+      if (force) say('Update check unavailable: the GM_ permissions are missing from the script header.', 8000);
+      return;
+    }
     const current = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0';
+    const fail = why => {
+      console.warn('[Dwell filters updater] ' + why);
+      if (force || why !== lastErr) say('Update check failed: ' + why, 14000);
+      lastErr = why;
+    };
     GM_xmlhttpRequest({
       method: 'GET',
       url: SCRIPT_URL + '?check=' + Date.now(),
       headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
       timeout: 10000,
       onload: function (res) {
-        if (!res || res.status !== 200 || !res.responseText) return;
+        if (!res || res.status !== 200 || !res.responseText) {
+          const st = res ? res.status : '?';
+          fail('GitHub answered HTTP ' + st + (st === 404 ? ' (wrong path/file name, or the repo is private)' : ''));
+          return;
+        }
         const m = res.responseText.match(/^\/\/ @version\s+(\S+)/m);
-        if (!m) return;
+        if (!m) { fail('no "// @version" line found in the GitHub file'); return; }
+        lastErr = '';
         const remote = m[1];
-        if (!isNewerVersion(remote, current)) return;
+        if (!isNewerVersion(remote, current)) {
+          if (force) say('Up to date (installed ' + current + ', GitHub ' + remote + ').', 6000);
+          return;
+        }
         if (remote === lastPrompted && !force) return;   // already prompted for this version
         lastPrompted = remote;
         const message = 'New version ' + remote + ' found (installed ' + current + '). Opening the installer.';
-        console.log('[Dwell filters updater] ' + message);
+        say(message, 8000);
         if (typeof GM_notification === 'function') {
           GM_notification({ title: 'Dwell Board filters update', text: message, timeout: 8000 });
         }
         GM_openInTab(SCRIPT_URL + '?v=' + encodeURIComponent(remote), { active: true });
       },
-      onerror: function () {},
-      ontimeout: function () {}
+      onerror: function () { fail('request blocked or network error (click "Always allow" for raw.githubusercontent.com if Tampermonkey asks)'); },
+      ontimeout: function () { fail('request timed out'); }
     });
   }
 
@@ -407,6 +430,7 @@
     const ui = {};
     FILTER_COLUMNS.forEach(c => (filters[c] = new Set()));
     let bar, countEl;
+    uiToast = toast;     // lets the update watchdog show messages
 
     /* ---- messaging ---- */
     const frames = () => [...document.querySelectorAll('iframe')].filter(f => f.contentWindow);

@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      2.0
-// @description  Purple dot + filter bar on the main page. The table lives in a cross-origin iframe, so the two parts talk via postMessage.
-// @match        https://logistics.azon.co.uk/*
-// @match        https://*.last-mile.azon.dev/*
+// @version      2.1
+// @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage).
+// @match        https://logistics.amazon.co.uk/*
+// @match        https://*.last-mile.amazon.dev/*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
@@ -13,8 +13,8 @@
   'use strict';
 
   /* ---------------- CONFIG ---------------- */
-  const TOP_HOST = 'logistics.azon.co.uk';            // main page (dot + filter bar)
-  const FRAME_HOST_SUFFIX = '.last-mile.azon.dev';    // iframe with the table
+  const TOP_HOST = 'logistics.amazon.co.uk';            // main page (dot + filter bar)
+  const FRAME_HOST_SUFFIX = '.last-mile.amazon.dev';    // iframe with the table
   const TAG = '__tmv2';
   const COLUMNS_TO_ENABLE = [
     'State', 'Route Code', 'Last Scan By', 'Cluster', 'Aisle',
@@ -22,6 +22,7 @@
     'Package Length', 'Package Width', 'Package Height', 'Package Weight'
   ];
   const FILTER_COLUMNS = ['State', 'Last Scan By', 'Cluster', 'Aisle', 'Route Code'];
+  const ANCHOR_COLUMN = 'Tracking Id';                // always-visible column, used to find the header row
   const VIEW_OPTIONS_TEXT = 'view options';
 
   const IS_TOP = window === window.top && location.hostname === TOP_HOST;
@@ -58,7 +59,9 @@
     const TOP_ORIGIN = 'https://' + TOP_HOST;
     const filters = {};
     FILTER_COLUMNS.forEach(c => (filters[c] = new Set()));
-    let active = false, running = false;
+    let active = false, running = false, lastDebug = '';
+    let hidden = [];                       // rows we hid
+    const origDisplay = new WeakMap();
 
     const post = msg => {
       try { window.parent.postMessage(Object.assign({ [TAG]: 1 }, msg), TOP_ORIGIN); } catch (e) { /* ignore */ }
@@ -90,7 +93,7 @@
       return sets.find(f => f.querySelector('input[value="Tracking ID"]')) || sets[0] || null;
     }
 
-    /* ---- step 1: tick the columns ---- */
+    /* ---- step 1: UNTICK everything, then TICK only the needed columns ---- */
     async function enableColumns() {
       let fs = findColumnFieldset();
       if (!fs) {
@@ -101,18 +104,28 @@
         if (!fs) { toast('View Options popup did not open'); return false; }
       }
 
-      const labels = [...fs.querySelectorAll('label')];
-      const missing = [];
-      for (const name of COLUMNS_TO_ENABLE) {
-        const lab = labels.find(l => norm(l.textContent) === norm(name));
+      const want = new Set(COLUMNS_TO_ENABLE.map(norm));
+      const seen = new Set();
+      const names = [...fs.querySelectorAll('label')].map(l => norm(l.textContent));
+
+      for (const nm of names) {
+        if (!nm || nm === 'select all') continue;
+        fs = findColumnFieldset() || fs;                       // re-query: React may re-render
+        const lab = [...fs.querySelectorAll('label')].find(l => norm(l.textContent) === nm);
         const cb = lab && lab.querySelector('input[type="checkbox"]');
-        if (!cb) { missing.push(name); continue; }
-        if (!cb.checked && !cb.disabled) { cb.click(); await sleep(60); }
+        if (!cb) continue;
+        seen.add(nm);
+        if (cb.disabled) continue;                              // e.g. Tracking Id is locked on
+        const should = want.has(nm);
+        if (cb.checked !== should) { cb.click(); await sleep(50); }
       }
+
+      const missing = COLUMNS_TO_ENABLE.filter(n => !seen.has(norm(n)));
       if (missing.length) toast('Checkbox not found: ' + missing.join(', '), 6000);
 
       // close / apply popup
       await sleep(250);
+      fs = findColumnFieldset() || fs;
       const popover = fs.closest('[id^="popover"]') || fs.parentElement;
       const applyBtn = popover && [...popover.querySelectorAll('button')]
         .find(b => /^(apply|done|save|ok|update|close)$/i.test(clean(b.textContent)));
@@ -126,83 +139,156 @@
           if (btn) btn.click();
         }
       }
-      await sleep(600);
+      await sleep(800);
       return true;
     }
 
-    /* ---- table access ---- */
-    function findRows(headRow) {
-      const table = headRow.closest('table');
-      if (table) return [...table.querySelectorAll('tr')].filter(r => r !== headRow && !r.querySelector('th'));
-      const n = headRow.children.length;
-      let anc = headRow;
-      for (let i = 0; i < 5 && anc.parentElement; i++) {
-        anc = anc.parentElement;
-        const rows = [...anc.getElementsByTagName(headRow.tagName)].filter(el =>
-          el !== headRow && el.children.length === n && !el.contains(headRow) && !headRow.contains(el));
-        if (rows.length) return rows;
+    /* ---- table detection: layout based (works without <th>, <table> or ARIA roles) ---- */
+    const IN_POPUP = '[role="dialog"], [role="listbox"], [id^="popover"], fieldset';
+    const range = document.createRange();
+
+    function scanTable() {
+      // 1) every visible text node with its position
+      const items = [];
+      const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = tw.nextNode())) {
+        const t = clean(n.nodeValue);
+        if (!t) continue;
+        const el = n.parentElement;
+        if (!el || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName) || el.closest(IN_POPUP)) continue;
+        range.selectNodeContents(n);
+        const r = range.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        items.push({ el, r, t: t.toLowerCase(), raw: t, cx: r.left + r.width / 2 });
       }
-      return [];
+
+      // 2) header row: find the anchor header ("Tracking Id") or any wanted header
+      const wantedNames = [ANCHOR_COLUMN, ...FILTER_COLUMNS].map(norm);
+      const anchors = items.filter(i => i.t === norm(ANCHOR_COLUMN));
+      const pool = anchors.length ? anchors : items.filter(i => wantedNames.includes(i.t));
+      if (!pool.length) return { ok: false, debug: 'No header text found (looked for "' + ANCHOR_COLUMN + '" and ' + FILTER_COLUMNS.join(', ') + ')' };
+      const bandTop = Math.min(...pool.map(i => i.r.top));
+
+      // 3) all header cells in that row -> column boundaries
+      const headerItems = items.filter(i => Math.abs(i.r.top - bandTop) <= 14 && i.r.height < 60);
+      const cells = [];
+      headerItems.forEach(i => {
+        let el = i.el;
+        while (el.parentElement && el.parentElement !== document.body &&
+          norm(el.parentElement.textContent) === i.t) el = el.parentElement;
+        if (cells.some(c => c.el === el)) return;
+        cells.push({ el, name: i.t, left: el.getBoundingClientRect().left, bottom: el.getBoundingClientRect().bottom });
+      });
+      cells.sort((a, b) => a.left - b.left);
+      const bandBottom = Math.max(...cells.map(c => c.bottom));
+
+      const colOf = cx => {
+        let idx = -1;
+        for (let k = 0; k < cells.length; k++) if (cx >= cells[k].left - 4) idx = k; else break;
+        return idx;
+      };
+      const colIdxByName = {};
+      FILTER_COLUMNS.forEach(c => {
+        const k = cells.findIndex(x => x.name === norm(c));
+        if (k >= 0) colIdxByName[c] = k;
+      });
+      const found = Object.keys(colIdxByName);
+      if (found.length < 2) {
+        return { ok: false, debug: 'Header row found (' + cells.map(c => c.name).join(' | ') +
+          ') but fewer than 2 of the filter columns are visible: ' + (found.join(', ') || 'none') };
+      }
+
+      // 4) data pieces in the filter columns
+      const nameByIdx = {};
+      found.forEach(c => (nameByIdx[colIdxByName[c]] = c));
+      const pieces = [];
+      items.forEach(i => {
+        if (i.r.top < bandBottom - 2) return;                  // header row or above
+        const k = colOf(i.cx);
+        if (k in nameByIdx) pieces.push({ el: i.el, col: nameByIdx[k], text: i.raw });
+      });
+      if (!pieces.length) return { ok: false, debug: 'Header row found but no data cells under the filter columns' };
+
+      // 5) row element = lowest ancestor that holds text from at least 2 different filter columns
+      const colsAt = new Map();
+      pieces.forEach(p => {
+        for (let a = p.el; a && a !== document.documentElement; a = a.parentElement) {
+          let s = colsAt.get(a);
+          if (!s) { s = new Set(); colsAt.set(a, s); }
+          s.add(p.col);
+        }
+      });
+      const primary = found[0];
+      const primaryPieces = pieces.filter(p => p.col === primary);
+      const rowSet = new Set();
+      primaryPieces.forEach(p => {
+        for (let a = p.el; a && a !== document.body; a = a.parentElement) {
+          if (colsAt.get(a).size >= 2) { rowSet.add(a); break; }
+        }
+      });
+      if (!rowSet.size || (primaryPieces.length > 3 && rowSet.size * 2 < primaryPieces.length)) {
+        return { ok: false, debug: 'Could not separate table rows (cells are not wrapped per row). Columns seen: ' +
+          found.join(', ') + '; data cells: ' + pieces.length + '; row elements: ' + rowSet.size };
+      }
+
+      // 6) text per row/column
+      const rowMap = new Map();
+      rowSet.forEach(el => rowMap.set(el, { el, cells: {} }));
+      pieces.forEach(p => {
+        for (let a = p.el; a && a !== document.body; a = a.parentElement) {
+          if (rowMap.has(a)) {
+            const row = rowMap.get(a);
+            row.cells[p.col] = row.cells[p.col] ? row.cells[p.col] + ' ' + p.text : p.text;
+            break;
+          }
+        }
+      });
+      return { ok: true, rows: [...rowMap.values()], found };
     }
 
-    function getColumn(name) {
-      const target = norm(name);
-      const cands = [...document.querySelectorAll('th, [role="columnheader"], button, [role="button"]')]
-        .filter(e => norm(e.textContent) === target &&
-          !e.closest('fieldset, [role="dialog"], [role="listbox"], [id^="popover"]'));
-      for (const c of cands) {
-        let cell = c.closest('th, [role="columnheader"]') || c;
-        while (cell.parentElement && cell.parentElement.children.length === 1) cell = cell.parentElement;
-        const headRow = cell.parentElement;
-        if (!headRow || headRow.children.length < 3) continue;
-        const idx = [...headRow.children].indexOf(cell);
-        const rows = findRows(headRow);
-        if (rows.length) return { idx, rows };
-      }
-      return null;
-    }
-    const cellText = (row, idx) => (row.children[idx] ? clean(row.children[idx].textContent) : '');
-
-    function headerDebug() {
-      const th = document.querySelectorAll('th').length;
-      const ch = document.querySelectorAll('[role="columnheader"]').length;
-      const btns = [...document.querySelectorAll('button')].map(b => clean(b.textContent)).filter(Boolean).slice(0, 14);
-      return 'th: ' + th + ', columnheader: ' + ch + ', buttons: ' + btns.join(' | ');
+    function restoreRows() {
+      hidden.forEach(el => { el.style.display = origDisplay.has(el) ? origDisplay.get(el) : ''; });
+      hidden = [];
     }
 
     /* ---- apply filters + report options back to the main page ---- */
     function sync() {
-      const cols = FILTER_COLUMNS.map(c => ({ c, info: getColumn(c) }));
-      const base = cols.find(x => x.info);
-      if (!base) { post({ type: 'options', ok: false }); return; }
+      restoreRows();                       // hidden rows have no layout, so unhide before scanning
+      const scan = scanTable();
+      if (!scan.ok) { lastDebug = scan.debug; post({ type: 'options', ok: false, debug: scan.debug }); return scan; }
 
       const options = {};
-      cols.forEach(({ c, info }) => {
-        if (!info) { options[c] = null; return; }
+      FILTER_COLUMNS.forEach(c => {
+        if (!scan.found.includes(c)) { options[c] = null; return; }
         const counts = new Map();
-        base.info.rows.forEach(r => {
-          const v = cellText(r, info.idx);
+        scan.rows.forEach(r => {
+          const v = r.cells[c] === undefined ? '' : r.cells[c];
           counts.set(v, (counts.get(v) || 0) + 1);
         });
         options[c] = [...counts.entries()];
       });
 
       let shown = 0;
-      base.info.rows.forEach(row => {
+      scan.rows.forEach(row => {
         let ok = true;
-        for (const { c, info } of cols) {
-          if (!info || !filters[c].size) continue;
-          if (!filters[c].has(cellText(row, info.idx))) { ok = false; break; }
+        for (const c of scan.found) {
+          if (!filters[c].size) continue;
+          const v = row.cells[c] === undefined ? '' : row.cells[c];
+          if (!filters[c].has(v)) { ok = false; break; }
         }
-        row.style.display = ok ? '' : 'none';
-        if (ok) shown++;
+        if (ok) { shown++; return; }
+        origDisplay.set(row.el, row.el.style.display);
+        row.el.style.display = 'none';
+        hidden.push(row.el);
       });
-      post({ type: 'options', ok: true, options, shown, total: base.info.rows.length });
+      post({ type: 'options', ok: true, options, shown, total: scan.rows.length });
+      return scan;
     }
 
     let timer;
     new MutationObserver(() => {
-      if (!active) return;
+      if (!active || running) return;
       clearTimeout(timer);
       timer = setTimeout(sync, 400);
     }).observe(document.body, { childList: true, subtree: true });
@@ -213,14 +299,14 @@
       post({ type: 'busy', value: true });
       try {
         if (!(await enableColumns())) return;
-        const ready = await waitFor(() => getColumn('State') || getColumn('Route Code'), 6000);
-        if (!ready) {
-          toast('Columns ticked, but table headers not found. ' + headerDebug(), 12000);
+        let scan = null;
+        const ok = await waitFor(() => { scan = sync(); return scan && scan.ok; }, 8000, 500);
+        if (!ok) {
+          toast('Columns were set, but the table could not be read. ' + lastDebug, 15000);
           return;
         }
         active = true;
-        sync();
-        toast('Done: columns enabled, filters ready');
+        toast('Done: columns set, filters ready');
       } catch (err) {
         console.error('[TM filters]', err);
         toast('Error: ' + err.message);
@@ -275,7 +361,7 @@
         Object.assign(toastEl.style, {
           position: 'fixed', right: '56px', bottom: '22px', zIndex: 2147483647,
           background: '#2d1b4e', color: '#fff', padding: '8px 12px', borderRadius: '8px',
-          font: '13px Arial, sans-serif', maxWidth: '380px', boxShadow: '0 2px 10px rgba(0,0,0,.35)',
+          font: '13px Arial, sans-serif', maxWidth: '420px', boxShadow: '0 2px 10px rgba(0,0,0,.35)',
           display: 'none', wordBreak: 'break-word'
         });
         document.body.appendChild(toastEl);
@@ -288,7 +374,7 @@
 
     /* ---- purple dot ---- */
     const dot = document.createElement('div');
-    dot.title = 'Enable columns + build filters';
+    dot.title = 'Reset columns + build filters';
     Object.assign(dot.style, {
       position: 'fixed', right: '18px', bottom: '18px', width: '22px', height: '22px',
       borderRadius: '50%', background: '#8a2be2', border: '2px solid #fff',
@@ -302,8 +388,8 @@
       gotReply = false;
       clearTimeout(noReplyTimer);
       noReplyTimer = setTimeout(() => {
-        if (!gotReply) toast('No response from the table frame. Make sure this script is installed and enabled for https://*.last-mile.azon.dev/*', 9000);
-      }, 8000);
+        if (!gotReply) toast('The table frame did not answer. Reload the page and make sure only this one script is enabled in Tampermonkey (it must run on logistics.azon.co.uk AND *.last-mile.azon.dev).', 10000);
+      }, 6000);
     });
     document.body.appendChild(dot);
 
@@ -315,7 +401,7 @@
     }
 
     function onOptions(d) {
-      if (!d.ok) { if (!bar) toast('Columns ticked, but the table columns were not found in the frame'); return; }
+      if (!d.ok) return;
       buildBar();
       FILTER_COLUMNS.forEach(c => { if (d.options[c]) renderOptions(c, new Map(d.options[c])); });
       countEl.textContent = 'Showing ' + d.shown + ' / ' + d.total + ' rows';

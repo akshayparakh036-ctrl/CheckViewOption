@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      3.2
+// @version      3.3
 // @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage). Includes a forced self-update watchdog.
 // @match        https://logistics.amazon.co.uk/*
 // @match        https://logistics.azon.co.uk/*
@@ -12,8 +12,8 @@
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
 // @connect      raw.githubusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.2
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.2
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.3
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.3
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
@@ -178,6 +178,11 @@
         FILTER_COLUMNS.forEach(c => (filters[c] = new Set((d.filters && d.filters[c]) || [])));
         sync();
       } else if (d.type === 'refresh') sync();
+      else if (d.type === 'stop') {            // filter bar was closed: stop and show all rows again
+        active = false;
+        FILTER_COLUMNS.forEach(c => filters[c].clear());
+        restoreRows();
+      }
     });
     post({ type: 'ready' });
 
@@ -436,7 +441,10 @@
     const ui = {};
     FILTER_COLUMNS.forEach(c => (filters[c] = new Set()));
     let bar, countEl;
+    let allowBar = false;        // true between a dot click and closing the bar
+    let listenersAdded = false;
     uiToast = toast;     // lets the update watchdog show messages
+    function padBody() { if (bar) document.body.style.paddingTop = bar.offsetHeight + 'px'; }
 
     /* ---- messaging ---- */
     const frames = () => [...document.querySelectorAll('iframe')].filter(f => f.contentWindow);
@@ -493,6 +501,7 @@
     dot.addEventListener('mouseenter', () => (dot.style.transform = 'scale(1.2)'));
     dot.addEventListener('mouseleave', () => (dot.style.transform = 'scale(1)'));
     dot.addEventListener('click', () => {
+      allowBar = true;
       if (!toWorker({ type: 'run' })) { toast('Table iframe not found on this page'); return; }
       gotReply = false;
       clearTimeout(noReplyTimer);
@@ -510,6 +519,24 @@
     setInterval(() => { dot.style.display = /dwell/i.test(location.pathname + location.hash) ? '' : 'none'; }, 1000);
 
     /* ---- filter bar ---- */
+    function closeBar() {
+      allowBar = false;
+      if (!bar) return;
+      FILTER_COLUMNS.forEach(c => filters[c].clear());
+      toWorker({ type: 'stop' });              // table frame shows every row again
+      bar.remove();
+      bar = null;
+      countEl = null;
+      Object.keys(ui).forEach(k => delete ui[k]);
+      document.body.style.paddingTop = '';
+    }
+
+    // auto-close when the page URL changes (also catches in-app navigation)
+    let lastHref = location.href;
+    setInterval(() => {
+      if (location.href !== lastHref) { lastHref = location.href; closeBar(); }
+    }, 500);
+
     function sendFilters() {
       const o = {};
       FILTER_COLUMNS.forEach(c => (o[c] = [...filters[c]]));
@@ -517,7 +544,7 @@
     }
 
     function onOptions(d) {
-      if (!d.ok) return;
+      if (!d.ok || !allowBar) return;
       buildBar();
       FILTER_COLUMNS.forEach(c => { if (d.options[c]) renderOptions(c, new Map(d.options[c])); });
       countEl.textContent = 'Showing ' + d.shown + ' / ' + d.total + ' rows';
@@ -613,11 +640,24 @@
       countEl.style.marginLeft = 'auto';
       bar.appendChild(countEl);
 
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.textContent = '\u2715';
+      x.title = 'Close filters (also clears them)';
+      Object.assign(x.style, {
+        background: 'transparent', color: '#fff', border: '1px solid #fff',
+        borderRadius: '6px', padding: '2px 9px', cursor: 'pointer', font: 'bold 14px Arial, sans-serif'
+      });
+      x.addEventListener('click', closeBar);
+      bar.appendChild(x);
+
       document.body.appendChild(bar);
-      document.addEventListener('click', closeAllPanels);
-      const pad = () => (document.body.style.paddingTop = bar.offsetHeight + 'px');
-      pad();
-      window.addEventListener('resize', pad);
+      if (!listenersAdded) {
+        listenersAdded = true;
+        document.addEventListener('click', closeAllPanels);
+        window.addEventListener('resize', padBody);
+      }
+      padBody();
     }
 
     function renderOptions(col, counts) {

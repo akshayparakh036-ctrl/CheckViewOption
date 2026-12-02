@@ -13,7 +13,7 @@
 
   /* ---------------- CONFIG ---------------- */
   const TOP_HOST = 'logistics.amazon.co.uk';            // main page (dot + filter bar)
-  const FRAME_HOST_SUFFIX = '.last-mile.azon.dev';    // iframe with the table
+  const FRAME_HOST_SUFFIX = '.last-mile.amazon.dev';    // iframe with the table
   const TAG = '__tmv2';
   const COLUMNS_TO_ENABLE = [
     'State', 'Route Code', 'Last Scan By', 'Cluster', 'Aisle',

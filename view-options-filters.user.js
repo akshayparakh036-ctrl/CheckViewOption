@@ -10,7 +10,7 @@
 // @grant        GM_registerMenuCommand
 // @connect      raw.githubusercontent.com
 // @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=2.2
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==

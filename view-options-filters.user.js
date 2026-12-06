@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      3.6
+// @version      3.7
 // @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage). Includes a forced self-update watchdog.
 // @match        https://logistics.amazon.co.uk/*
 // @match        https://logistics.azon.co.uk/*
@@ -12,8 +12,8 @@
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
 // @connect      raw.githubusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.6
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.6
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.7
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.7
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
@@ -440,15 +440,35 @@
     const filters = {};
     const ui = {};
     FILTER_COLUMNS.forEach(c => (filters[c] = new Set()));
-    let bar, countEl;
+    // The dot and the message box also live in a Shadow DOM so the site's CSS can't distort them.
+    let uiHost = null, uiShadow = null;
+    function uiRoot() {
+      if (!uiHost) {
+        uiHost = document.createElement('tm-ui-host');
+        uiHost.id = 'tm-ui-host';
+        uiHost.style.cssText = 'all:initial !important;position:fixed !important;right:0 !important;' +
+          'bottom:0 !important;width:0 !important;height:0 !important;display:block !important;' +
+          'z-index:2147483647 !important;';
+        uiShadow = uiHost.attachShadow({ mode: 'open' });
+        document.body.appendChild(uiHost);
+      }
+      return uiShadow;
+    }
+    let bar, countEl, host, moved = false;   // host = fixed-position element holding a shadow root; bar = the panel inside it
     let allowBar = false;        // true between a dot click and closing the bar
     let listenersAdded = false;
     uiToast = toast;     // lets the update watchdog show messages
-    function padBody() {   // floating bar: no page offset, only keep it inside the window after a resize
-      if (!bar || bar.style.transform !== 'none') return;
-      const r = bar.getBoundingClientRect();
-      bar.style.left = Math.max(0, Math.min(window.innerWidth - r.width, r.left)) + 'px';
-      bar.style.top = Math.max(0, Math.min(window.innerHeight - r.height, r.top)) + 'px';
+    function setPos(l, t) {                     // used once the panel has been dragged
+      host.style.setProperty('left', l + 'px', 'important');
+      host.style.setProperty('right', 'auto', 'important');
+      host.style.setProperty('margin', '0', 'important');
+      host.style.setProperty('top', t + 'px', 'important');
+    }
+    function padBody() {   // floating panel: only keep it inside the window after a resize
+      if (!host || !moved) return;
+      const r = host.getBoundingClientRect();
+      setPos(Math.max(0, Math.min(window.innerWidth - r.width, r.left)),
+             Math.max(0, Math.min(window.innerHeight - r.height, r.top)));
     }
 
     /* ---- messaging ---- */
@@ -486,7 +506,7 @@
           font: '13px Arial, sans-serif', maxWidth: '420px', boxShadow: '0 2px 10px rgba(0,0,0,.35)',
           display: 'none', wordBreak: 'break-word'
         });
-        document.body.appendChild(toastEl);
+        uiRoot().appendChild(toastEl);
       }
       toastEl.textContent = msg;
       toastEl.style.display = 'block';
@@ -519,10 +539,10 @@
         }
       }, 6000);
     });
-    document.body.appendChild(dot);
+    uiRoot().appendChild(dot);
     // show the dot only on the dwell page (re-checked every second, so it follows in-app navigation)
     setInterval(() => {
-      if (!document.body.contains(dot)) document.body.appendChild(dot);   // the page removed it: put it back
+      if (!document.body.contains(uiHost)) document.body.appendChild(uiHost);   // the page removed it: put it back
       dot.style.display = /dwell/i.test(location.href) ? '' : 'none';
     }, 1000);
 
@@ -532,7 +552,9 @@
       if (!bar) return;
       FILTER_COLUMNS.forEach(c => filters[c].clear());
       toWorker({ type: 'stop' });              // table frame shows every row again
-      bar.remove();
+      host.remove();
+      host = null;
+      moved = false;
       bar = null;
       countEl = null;
       Object.keys(ui).forEach(k => delete ui[k]);
@@ -569,16 +591,28 @@
 
     function buildBar() {
       if (bar) return;
+      // The panel lives in a Shadow DOM, so the website's own CSS can't stretch or squash it.
+      host = document.createElement('tm-filter-host');
+      host.id = 'tm-filter-host';
+      host.style.cssText = 'all:initial !important;position:fixed !important;top:10px !important;' +
+        'left:0 !important;right:0 !important;margin:0 auto !important;width:max-content !important;' +
+        'max-width:calc(100vw - 20px) !important;height:auto !important;display:block !important;' +
+        'z-index:2147483000 !important;';
+      const shadow = host.attachShadow({ mode: 'open' });
+      const css = document.createElement('style');
+      css.textContent = '*{box-sizing:border-box} button{font:inherit} input{font:inherit}';
+      shadow.appendChild(css);
+      moved = false;
+
       bar = document.createElement('div');
       bar.id = 'tm-filter-bar';
       Object.assign(bar.style, {
-        position: 'fixed', top: '10px', left: '50%', transform: 'translateX(-50%)',
-        width: 'max-content', maxWidth: 'calc(100vw - 20px)', boxSizing: 'border-box',
-        zIndex: 2147483000, background: '#2d1b4e', color: '#fff',
+        background: '#2d1b4e', color: '#fff', textAlign: 'left', lineHeight: '1.3',
         border: '1px solid #8a2be2', borderRadius: '12px', padding: '6px 10px',
         display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px',
         font: '12px Arial, sans-serif', boxShadow: '0 6px 22px rgba(0,0,0,.45)'
       });
+      shadow.appendChild(bar);
 
       const title = document.createElement('strong');
       title.textContent = '\u2630 Filters';
@@ -589,19 +623,18 @@
       // drag the bar by its title (pointer capture keeps it working over the table iframe)
       let drag = null;
       title.addEventListener('pointerdown', e => {
-        const r = bar.getBoundingClientRect();
-        bar.style.transform = 'none';
-        bar.style.left = r.left + 'px';
-        bar.style.top = r.top + 'px';
+        const r = host.getBoundingClientRect();
+        moved = true;
+        setPos(r.left, r.top);
         drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
         try { title.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
         e.preventDefault();
       });
       title.addEventListener('pointermove', e => {
         if (!drag) return;
-        const w = bar.offsetWidth, h = bar.offsetHeight;
-        bar.style.left = Math.max(0, Math.min(window.innerWidth - w, e.clientX - drag.dx)) + 'px';
-        bar.style.top = Math.max(0, Math.min(window.innerHeight - h, e.clientY - drag.dy)) + 'px';
+        const w = host.offsetWidth, h = host.offsetHeight;
+        setPos(Math.max(0, Math.min(window.innerWidth - w, e.clientX - drag.dx)),
+               Math.max(0, Math.min(window.innerHeight - h, e.clientY - drag.dy)));
       });
       const endDrag = () => { drag = null; };
       title.addEventListener('pointerup', endDrag);
@@ -703,7 +736,7 @@
       x.addEventListener('click', closeBar);
       bar.appendChild(x);
 
-      document.body.appendChild(bar);
+      document.body.appendChild(host);
       if (!listenersAdded) {
         listenersAdded = true;
         document.addEventListener('click', closeAllPanels);

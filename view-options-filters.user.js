@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      3.7
-// @description  ONE script: purple dot + filter bar on the main page; the same script also runs inside the table iframe and does the DOM work (talks via postMessage). Includes a forced self-update watchdog.
+// @version      4.0
+// @description  ONE script: purple dot sets the table columns, reads ALL pages of the table and gives a floating filter panel + combined results table. Includes a forced self-update watchdog.
 // @match        https://logistics.amazon.co.uk/*
 // @match        https://logistics.azon.co.uk/*
 // @match        https://*.last-mile.amazon.dev/*
@@ -12,8 +12,8 @@
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
 // @connect      raw.githubusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.7
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=3.7
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.0
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.0
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
@@ -23,7 +23,7 @@
 
   /* ---------------- CONFIG ---------------- */
   // Both spellings are accepted (amazon / azon) so the script works whichever one your network uses.
-  const TOP_HOST_RE = /^logistics\.(amazon|azon)\.co\.uk$/;          // main page (dot + filter bar)
+  const TOP_HOST_RE = /^logistics\.(amazon|azon)\.co\.uk$/;          // main page (dot + filter panel)
   const FRAME_HOST_RE = /\.last-mile\.(amazon|azon)\.dev$/;          // iframe with the table
   const isTopHost = h => TOP_HOST_RE.test(h || '');
   const isFrameHost = h => FRAME_HOST_RE.test(h || '');
@@ -37,6 +37,8 @@
   const FILTER_COLUMNS = ['State', 'Last Scan By', 'Cluster', 'Aisle', 'Route Code'];
   const ANCHOR_COLUMN = 'Tracking Id';                // always-visible column, used to find the header row
   const VIEW_OPTIONS_TEXT = 'view options';
+  const MAX_PAGES = 500;                              // safety limit while reading pages
+  const RENDER_LIMIT = 1000;                          // max rows drawn in the results table (CSV has all)
 
   const IS_TOP = window === window.top && isTopHost(location.hostname);
   const parentOrigin = (location.ancestorOrigins && location.ancestorOrigins[0]) || '';
@@ -157,11 +159,7 @@
    *  WORKER  (runs inside the table iframe: no UI, does all DOM work)
    * ===================================================================== */
   function worker() {
-    const filters = {};
-    FILTER_COLUMNS.forEach(c => (filters[c] = new Set()));
-    let active = false, running = false, lastDebug = '';
-    let hidden = [];                       // rows we hid
-    const origDisplay = new WeakMap();
+    let running = false, stopFlag = false;
 
     const post = msg => {
       try { window.parent.postMessage(Object.assign({ [TAG]: 1 }, msg), '*'); } catch (e) { /* ignore */ }
@@ -173,16 +171,9 @@
       const d = e.data;
       if (!d || !d[TAG]) return;
       if (d.type === 'hello') post({ type: 'ready' });
-      else if (d.type === 'run') run();
-      else if (d.type === 'filters') {
-        FILTER_COLUMNS.forEach(c => (filters[c] = new Set((d.filters && d.filters[c]) || [])));
-        sync();
-      } else if (d.type === 'refresh') sync();
-      else if (d.type === 'stop') {            // filter bar was closed: stop and show all rows again
-        active = false;
-        FILTER_COLUMNS.forEach(c => filters[c].clear());
-        restoreRows();
-      }
+      else if (d.type === 'run') run(true);
+      else if (d.type === 'reload') run(false);
+      else if (d.type === 'stop') stopFlag = true;
     });
     post({ type: 'ready' });
 
@@ -260,8 +251,10 @@
 
     /* ---- table detection: layout based (works without <th>, <table> or ARIA roles) ---- */
     const IN_POPUP = '[role="dialog"], [role="listbox"], [id^="popover"], fieldset';
+    const IN_PAGER = 'nav, [role="navigation"], [aria-label*="agination" i]';
     const range = document.createRange();
 
+    // Returns { ok, rows:[{el, all:[...]}], headers:[...] } for the CURRENT page of the table.
     function scanTable() {
       // 1) every visible text node with its position
       const items = [];
@@ -271,7 +264,8 @@
         const t = clean(n.nodeValue);
         if (!t) continue;
         const el = n.parentElement;
-        if (!el || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName) || el.closest(IN_POPUP)) continue;
+        if (!el || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName) || el.closest(IN_POPUP) || el.closest(IN_PAGER)) continue;
+        if (el === mark || mark.contains(el)) continue;
         range.selectNodeContents(n);
         const r = range.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
@@ -286,14 +280,15 @@
       const bandTop = Math.min(...pool.map(i => i.r.top));
 
       // 3) all header cells in that row -> column boundaries
-      const headerItems = items.filter(i => Math.abs(i.r.top - bandTop) <= 14 && i.r.height < 60);
+      const headerItems = items.filter(i => Math.abs(i.r.top - bandTop) <= 24 && i.r.height < 70);
       const cells = [];
       headerItems.forEach(i => {
         let el = i.el;
         while (el.parentElement && el.parentElement !== document.body &&
           norm(el.parentElement.textContent) === i.t) el = el.parentElement;
         if (cells.some(c => c.el === el)) return;
-        cells.push({ el, name: i.t, left: el.getBoundingClientRect().left, bottom: el.getBoundingClientRect().bottom });
+        const br = el.getBoundingClientRect();
+        cells.push({ el, name: i.t, raw: i.raw, left: br.left, bottom: br.bottom });
       });
       cells.sort((a, b) => a.left - b.left);
       const bandBottom = Math.max(...cells.map(c => c.bottom));
@@ -325,7 +320,8 @@
       });
       if (!pieces.length) return { ok: false, debug: 'Header row found but no data cells under the filter columns' };
 
-      // 5) row element = lowest ancestor that holds text from at least 2 different filter columns
+      // 5) row element = lowest ancestor that holds text from enough different filter columns
+      const need = Math.min(found.length, Math.max(2, Math.ceil(found.length * 0.6)));
       const colsAt = new Map();
       pieces.forEach(p => {
         for (let a = p.el; a && a !== document.documentElement; a = a.parentElement) {
@@ -339,7 +335,7 @@
       const rowSet = new Set();
       primaryPieces.forEach(p => {
         for (let a = p.el; a && a !== document.body; a = a.parentElement) {
-          if (colsAt.get(a).size >= 2) { rowSet.add(a); break; }
+          if (colsAt.get(a).size >= need) { rowSet.add(a); break; }
         }
       });
       if (!rowSet.size || (primaryPieces.length > 3 && rowSet.size * 2 < primaryPieces.length)) {
@@ -347,81 +343,160 @@
           found.join(', ') + '; data cells: ' + pieces.length + '; row elements: ' + rowSet.size };
       }
 
-      // 6) text per row/column
+      // 6) text of EVERY column per row
+      const nCols = cells.length;
       const rowMap = new Map();
-      rowSet.forEach(el => rowMap.set(el, { el, cells: {} }));
-      pieces.forEach(p => {
-        for (let a = p.el; a && a !== document.body; a = a.parentElement) {
+      rowSet.forEach(el => rowMap.set(el, { el, all: Array(nCols).fill('') }));
+      items.forEach(i => {
+        if (i.r.top < bandBottom - 2) return;
+        const k = colOf(i.cx);
+        if (k < 0) return;
+        for (let a = i.el; a && a !== document.body; a = a.parentElement) {
           if (rowMap.has(a)) {
             const row = rowMap.get(a);
-            row.cells[p.col] = row.cells[p.col] ? row.cells[p.col] + ' ' + p.text : p.text;
+            row.all[k] = row.all[k] ? row.all[k] + ' ' + i.raw : i.raw;
             break;
           }
         }
       });
-      return { ok: true, rows: [...rowMap.values()], found };
+      return { ok: true, rows: [...rowMap.values()], headers: cells.map(c => c.raw) };
     }
 
-    function restoreRows() {
-      hidden.forEach(el => { el.style.display = origDisplay.has(el) ? origDisplay.get(el) : ''; });
-      hidden = [];
+    /* ---- pagination ---- */
+    const CLICKABLE = 'button, a, li, [role="button"], [role="link"]';
+
+    function labelOf(e) {
+      const own = clean(e.getAttribute('aria-label') || e.getAttribute('title') || e.textContent);
+      if (own) return own;
+      const inner = e.querySelector('[aria-label], [title]');
+      return inner ? clean(inner.getAttribute('aria-label') || inner.getAttribute('title')) : '';
+    }
+    function isDisabled(el) {
+      let e = el;
+      for (let i = 0; i < 3 && e && e !== document.body; i++, e = e.parentElement) {
+        if (e.disabled || e.getAttribute('aria-disabled') === 'true' || /disabled/i.test(String(e.className))) return true;
+      }
+      return false;
+    }
+    function nextCandidates() {
+      return [...document.querySelectorAll(CLICKABLE)].filter(e => {
+        if (e.closest(IN_POPUP)) return false;
+        const l = labelOf(e);
+        if (!l || l.length > 30) return false;
+        return /^(next|next page|go to next page)$/i.test(l) || /^(\u203A|>|\u00BB|\u2192|\u25B6)$/.test(l) || /\bnext page\b/i.test(l);
+      }).sort((a, b) =>
+        (isDisabled(a) ? 1 : 0) - (isDisabled(b) ? 1 : 0) ||
+        (/^(BUTTON|A)$/.test(a.tagName) ? 0 : 1) - (/^(BUTTON|A)$/.test(b.tagName) ? 0 : 1)).slice(0, 6);
+    }
+    function pageNumberFrom(label) {
+      if (/next|previous|prev/i.test(label)) return 0;
+      if (/^\d+$/.test(label)) return Number(label);
+      const m = label.match(/\bpage\s+(\d+)\b/i);
+      return m ? Number(m[1]) : 0;
+    }
+    function pageButtons() {
+      const out = {};
+      document.querySelectorAll(CLICKABLE).forEach(e => {
+        if (e.closest(IN_POPUP) || isDisabled(e)) return;
+        const n = pageNumberFrom(labelOf(e));
+        if (n > 0 && (!out[n] || /^(BUTTON|A)$/.test(e.tagName))) out[n] = e;
+      });
+      return out;
+    }
+    function clickPageNumber(n) {
+      const el = pageButtons()[n];
+      if (el) el.click();
+      return !!el;
     }
 
-    /* ---- apply filters + report options back to the main page ---- */
-    function sync() {
-      restoreRows();                       // hidden rows have no layout, so unhide before scanning
-      const scan = scanTable();
-      if (!scan.ok) { lastDebug = scan.debug; post({ type: 'options', ok: false, debug: scan.debug }); return scan; }
+    const sigOf = () => document.body.innerText || '';
+    async function waitStable() {
+      let last = sigOf(), since = Date.now();
+      const end = Date.now() + 4000;
+      while (Date.now() < end) {
+        await sleep(150);
+        const cur = sigOf();
+        if (cur !== last) { last = cur; since = Date.now(); }
+        else if (Date.now() - since >= 500) return;
+      }
+    }
+    async function waitChange(prev, timeout) {
+      const end = Date.now() + timeout;
+      while (Date.now() < end) {
+        if (stopFlag) return false;
+        if (sigOf() !== prev) { await waitStable(); return true; }
+        await sleep(200);
+      }
+      return false;
+    }
 
-      const options = {};
-      FILTER_COLUMNS.forEach(c => {
-        if (!scan.found.includes(c)) { options[c] = null; return; }
-        const counts = new Map();
-        scan.rows.forEach(r => {
-          const v = r.cells[c] === undefined ? '' : r.cells[c];
-          counts.set(v, (counts.get(v) || 0) + 1);
+    // Reads page 1, then clicks "next" until there are no new rows. Returns the combined data.
+    async function loadAll() {
+      const seen = new Set();
+      const rows = [];
+      let headers = null, pages = 0;
+
+      const addPage = () => {
+        const s = scanTable();
+        if (!s.ok) return { ok: false, debug: s.debug, added: 0 };
+        if (!headers) headers = s.headers;
+        let added = 0;
+        s.rows.forEach(r => {
+          const key = r.all.join('\u0001');
+          if (!seen.has(key)) { seen.add(key); rows.push(r.all); added++; }
         });
-        options[c] = [...counts.entries()];
-      });
+        return { ok: true, added };
+      };
 
-      let shown = 0;
-      scan.rows.forEach(row => {
-        let ok = true;
-        for (const c of scan.found) {
-          if (!filters[c].size) continue;
-          const v = row.cells[c] === undefined ? '' : row.cells[c];
-          if (!filters[c].has(v)) { ok = false; break; }
+      let sig = sigOf();
+      if (clickPageNumber(1)) await waitChange(sig, 1500);
+
+      let r = addPage();
+      if (!r.ok) return { error: r.debug };
+      pages = 1;
+      post({ type: 'progress', pages, rows: rows.length });
+
+      while (pages < MAX_PAGES && !stopFlag) {
+        let advanced = false;
+
+        for (const el of nextCandidates()) {
+          if (stopFlag) break;
+          if (isDisabled(el)) continue;
+          const prev = sigOf();
+          el.click();
+          if (await waitChange(prev, 3500)) { advanced = true; break; }
         }
-        if (ok) { shown++; return; }
-        origDisplay.set(row.el, row.el.style.display);
-        row.el.style.display = 'none';
-        hidden.push(row.el);
-      });
-      post({ type: 'options', ok: true, options, shown, total: scan.rows.length });
-      return scan;
+        if (!advanced && !stopFlag) {                           // fallback: the numbered page button
+          const prev = sigOf();
+          if (clickPageNumber(pages + 1) && await waitChange(prev, 3500)) advanced = true;
+        }
+        if (!advanced || stopFlag) break;
+
+        r = addPage();
+        if (!r.ok || r.added === 0) break;                      // nothing new: reached the end
+        pages++;
+        post({ type: 'progress', pages, rows: rows.length });
+      }
+
+      if (pages > 1) clickPageNumber(1);                        // leave the table on page 1
+      return { headers, rows, pages, complete: !stopFlag };
     }
 
-    let timer;
-    new MutationObserver(() => {
-      if (!active || running) return;
-      clearTimeout(timer);
-      timer = setTimeout(sync, 400);
-    }).observe(document.body, { childList: true, subtree: true });
-
-    async function run() {
+    async function run(withColumns) {
       if (running) return;
       running = true;
+      stopFlag = false;
       post({ type: 'busy', value: true });
       try {
-        if (!(await enableColumns())) return;
-        let scan = null;
-        const ok = await waitFor(() => { scan = sync(); return scan && scan.ok; }, 8000, 500);
-        if (!ok) {
-          toast('Columns were set, but the table could not be read. ' + lastDebug, 15000);
+        if (withColumns && !(await enableColumns())) return;
+        const ready = await waitFor(() => scanTable().ok, 8000, 500);
+        if (!ready) {
+          toast('Columns were set, but the table could not be read. ' + (scanTable().debug || ''), 15000);
           return;
         }
-        active = true;
-        toast('Done: columns set, filters ready');
+        const res = await loadAll();
+        if (res.error) { toast('Could not read the table. ' + res.error, 15000); return; }
+        post({ type: 'dataset', headers: res.headers, rows: res.rows, pages: res.pages, complete: res.complete });
       } catch (err) {
         console.error('[TM filters]', err);
         toast('Error: ' + err.message);
@@ -433,13 +508,14 @@
   }
 
   /* =====================================================================
-   *  TOP  (main page: purple dot, toast, filter bar)
+   *  TOP  (main page: purple dot, toast, floating filter panel + results)
    * ===================================================================== */
   function topUI() {
-    let ready = false, gotReply = false, noReplyTimer;
+    let ready = false, gotReply = false, noReplyTimer, busy = false;
     const filters = {};
     const ui = {};
     FILTER_COLUMNS.forEach(c => (filters[c] = new Set()));
+
     // The dot and the message box also live in a Shadow DOM so the site's CSS can't distort them.
     let uiHost = null, uiShadow = null;
     function uiRoot() {
@@ -454,17 +530,23 @@
       }
       return uiShadow;
     }
-    let bar, countEl, host, moved = false;   // host = fixed-position element holding a shadow root; bar = the panel inside it
-    let allowBar = false;        // true between a dot click and closing the bar
+
+    let bar, countEl, host, resultsBox, toggleBtn, moved = false;
+    let allowBar = false;        // true between a dot click and closing the panel
     let listenersAdded = false;
-    uiToast = toast;     // lets the update watchdog show messages
+    let dataset = null;          // { headers, rows, pages, complete } = ALL pages of the table
+    let colIdx = {};             // filter column -> index in dataset.headers
+    let filtered = [];           // rows matching the filters
+    let tableHidden = false;
+    uiToast = toast;             // lets the update watchdog show messages
+
     function setPos(l, t) {                     // used once the panel has been dragged
       host.style.setProperty('left', l + 'px', 'important');
       host.style.setProperty('right', 'auto', 'important');
       host.style.setProperty('margin', '0', 'important');
       host.style.setProperty('top', t + 'px', 'important');
     }
-    function padBody() {   // floating panel: only keep it inside the window after a resize
+    function keepInView() {                     // after a window resize
       if (!host || !moved) return;
       const r = host.getBoundingClientRect();
       setPos(Math.max(0, Math.min(window.innerWidth - r.width, r.left)),
@@ -490,8 +572,13 @@
       gotReply = true;
       if (d.type === 'ready') ready = true;
       else if (d.type === 'toast') toast(d.msg, d.ms);
-      else if (d.type === 'busy') dot.style.opacity = d.value ? '.5' : '1';
-      else if (d.type === 'options') onOptions(d);
+      else if (d.type === 'busy') {
+        busy = !!d.value;
+        dot.style.opacity = busy ? '.5' : '1';
+        dot.title = busy ? 'Reading pages... click to stop' : 'Reset columns, read ALL pages, build filters';
+      }
+      else if (d.type === 'progress') toast('Reading all pages: page ' + d.pages + ', ' + d.rows + ' rows so far. Click the purple dot to stop.', 6000);
+      else if (d.type === 'dataset') onDataset(d);
     });
     setInterval(() => { if (!ready) toWorker({ type: 'hello' }); }, 1500);
 
@@ -516,7 +603,8 @@
 
     /* ---- purple dot ---- */
     const dot = document.createElement('div');
-    dot.title = 'Reset columns + build filters';
+    dot.id = 'tm-dot';
+    dot.title = 'Reset columns, read ALL pages, build filters';
     Object.assign(dot.style, {
       position: 'fixed', right: '18px', bottom: '18px', width: '22px', height: '22px',
       borderRadius: '50%', background: '#8a2be2', border: '2px solid #fff',
@@ -526,6 +614,7 @@
     dot.addEventListener('mouseenter', () => (dot.style.transform = 'scale(1.2)'));
     dot.addEventListener('mouseleave', () => (dot.style.transform = 'scale(1)'));
     dot.addEventListener('click', () => {
+      if (busy) { toWorker({ type: 'stop' }); toast('Stopping after the current page...'); return; }
       allowBar = true;
       if (!toWorker({ type: 'run' })) { toast('Table iframe not found on this page'); return; }
       gotReply = false;
@@ -546,17 +635,101 @@
       dot.style.display = /dwell/i.test(location.href) ? '' : 'none';
     }, 1000);
 
-    /* ---- filter bar ---- */
+    /* ---- filtering over ALL pages ---- */
+    function norm2(v) { return v === undefined || v === null ? '' : String(v); }
+
+    function applyAndRender() {
+      if (!dataset) return;
+      const active = FILTER_COLUMNS.filter(c => colIdx[c] >= 0 && filters[c].size);
+      filtered = dataset.rows.filter(r => active.every(c => filters[c].has(norm2(r[colIdx[c]]))));
+      if (countEl) {
+        countEl.textContent = 'Showing ' + filtered.length + ' / ' + dataset.rows.length + ' rows (' +
+          dataset.pages + ' page' + (dataset.pages === 1 ? '' : 's') + (dataset.complete ? '' : ', partial') + ')';
+      }
+      renderResults();
+    }
+
+    function refreshOptions() {
+      FILTER_COLUMNS.forEach(c => {
+        if (!(colIdx[c] >= 0) || !ui[c]) return;
+        const counts = new Map();
+        dataset.rows.forEach(r => {
+          const v = norm2(r[colIdx[c]]);
+          counts.set(v, (counts.get(v) || 0) + 1);
+        });
+        renderOptions(c, counts);
+      });
+    }
+
+    function onDataset(d) {
+      if (!allowBar) return;
+      dataset = { headers: d.headers || [], rows: d.rows || [], pages: d.pages || 1, complete: d.complete !== false };
+      colIdx = {};
+      FILTER_COLUMNS.forEach(c => { colIdx[c] = dataset.headers.findIndex(h => norm(h) === norm(c)); });
+      buildBar();
+      refreshOptions();
+      applyAndRender();
+      toast((dataset.complete ? 'Done: ' : 'Stopped: ') + dataset.rows.length + ' rows from ' + dataset.pages +
+        ' page' + (dataset.pages === 1 ? '' : 's') + ' loaded. Filters now cover all of them.', 6000);
+    }
+
+    function renderResults() {
+      if (!resultsBox || !dataset) return;
+      if (tableHidden) { resultsBox.style.display = 'none'; return; }
+      resultsBox.style.display = 'block';
+      resultsBox.textContent = '';
+      const table = document.createElement('table');
+      const thead = document.createElement('thead');
+      const hr = document.createElement('tr');
+      dataset.headers.forEach(h => { const th = document.createElement('th'); th.textContent = h; hr.appendChild(th); });
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      filtered.slice(0, RENDER_LIMIT).forEach(r => {
+        const tr = document.createElement('tr');
+        dataset.headers.forEach((h, k) => { const td = document.createElement('td'); td.textContent = norm2(r[k]); tr.appendChild(td); });
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      resultsBox.appendChild(table);
+      const note = document.createElement('div');
+      Object.assign(note.style, { padding: '6px 10px', font: '11px Arial, sans-serif', color: '#555' });
+      if (!filtered.length) note.textContent = 'No rows match these filters.';
+      else if (filtered.length > RENDER_LIMIT) note.textContent = 'Showing the first ' + RENDER_LIMIT + ' of ' + filtered.length + ' rows. Use the CSV button to get all of them.';
+      if (note.textContent) resultsBox.appendChild(note);
+    }
+
+    function exportCsv() {
+      if (!dataset) return;
+      const q = v => (/[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
+      const lines = [dataset.headers.map(q).join(',')]
+        .concat(filtered.map(r => dataset.headers.map((h, k) => q(norm2(r[k]))).join(',')));
+      const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'dwell_filtered.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    /* ---- panel ---- */
     function closeBar() {
       allowBar = false;
       if (!bar) return;
+      if (busy) toWorker({ type: 'stop' });
       FILTER_COLUMNS.forEach(c => filters[c].clear());
-      toWorker({ type: 'stop' });              // table frame shows every row again
       host.remove();
       host = null;
       moved = false;
       bar = null;
       countEl = null;
+      resultsBox = null;
+      toggleBtn = null;
+      dataset = null;
+      filtered = [];
       Object.keys(ui).forEach(k => delete ui[k]);
     }
 
@@ -565,19 +738,6 @@
     setInterval(() => {
       if (location.href !== lastHref) { lastHref = location.href; closeBar(); }
     }, 500);
-
-    function sendFilters() {
-      const o = {};
-      FILTER_COLUMNS.forEach(c => (o[c] = [...filters[c]]));
-      toWorker({ type: 'filters', filters: o });
-    }
-
-    function onOptions(d) {
-      if (!d.ok || !allowBar) return;
-      buildBar();
-      FILTER_COLUMNS.forEach(c => { if (d.options[c]) renderOptions(c, new Map(d.options[c])); });
-      countEl.textContent = 'Showing ' + d.shown + ' / ' + d.total + ' rows';
-    }
 
     function closeAllPanels() {
       FILTER_COLUMNS.forEach(c => ui[c] && (ui[c].panel.style.display = 'none'));
@@ -600,13 +760,20 @@
         'z-index:2147483000 !important;';
       const shadow = host.attachShadow({ mode: 'open' });
       const css = document.createElement('style');
-      css.textContent = '*{box-sizing:border-box} button{font:inherit} input{font:inherit}';
+      css.textContent =
+        '*{box-sizing:border-box} button{font:inherit} input{font:inherit}' +
+        'table{border-collapse:collapse;width:100%;font:11px Arial,sans-serif;color:#111}' +
+        'th{position:sticky;top:0;background:#ece6f7;color:#2d1b4e;text-align:left;padding:4px 8px;' +
+        'border-bottom:2px solid #8a2be2;white-space:nowrap}' +
+        'td{padding:3px 8px;border-bottom:1px solid #e6e6e6;white-space:nowrap}' +
+        'tr:nth-child(even) td{background:#faf8fe}';
       shadow.appendChild(css);
       moved = false;
 
       bar = document.createElement('div');
       bar.id = 'tm-filter-bar';
       Object.assign(bar.style, {
+        position: 'relative', zIndex: 2, width: 'max-content', maxWidth: '100%', margin: '0 auto',
         background: '#2d1b4e', color: '#fff', textAlign: 'left', lineHeight: '1.3',
         border: '1px solid #8a2be2', borderRadius: '12px', padding: '6px 10px',
         display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px',
@@ -614,13 +781,21 @@
       });
       shadow.appendChild(bar);
 
+      resultsBox = document.createElement('div');
+      Object.assign(resultsBox.style, {
+        display: 'none', marginTop: '6px', background: '#fff', borderRadius: '10px',
+        border: '1px solid #8a2be2', boxShadow: '0 6px 22px rgba(0,0,0,.45)',
+        width: 'min(1100px, calc(100vw - 20px))', maxHeight: '55vh', overflow: 'auto'
+      });
+      shadow.appendChild(resultsBox);
+
       const title = document.createElement('strong');
       title.textContent = '\u2630 Filters';
       title.title = 'Drag to move';
       Object.assign(title.style, { cursor: 'move', userSelect: 'none', touchAction: 'none' });
       bar.appendChild(title);
 
-      // drag the bar by its title (pointer capture keeps it working over the table iframe)
+      // drag the panel by its title (pointer capture keeps it working over the table iframe)
       let drag = null;
       title.addEventListener('pointerdown', e => {
         const r = host.getBoundingClientRect();
@@ -655,7 +830,7 @@
         Object.assign(panel.style, {
           display: 'none', position: 'absolute', top: '100%', left: 0, marginTop: '4px',
           background: '#fff', color: '#222', border: '1px solid #bbb', borderRadius: '6px',
-          boxShadow: '0 4px 14px rgba(0,0,0,.3)', minWidth: '200px', maxWidth: '80vw', zIndex: 2147483001
+          boxShadow: '0 4px 14px rgba(0,0,0,.3)', minWidth: '200px', maxWidth: '80vw', zIndex: 5
         });
 
         const search = document.createElement('input');
@@ -695,24 +870,42 @@
         updateBtn(col);
       });
 
-      const clear = document.createElement('button');
-      clear.type = 'button';
-      clear.textContent = 'Clear all';
-      Object.assign(clear.style, {
-        background: 'transparent', color: '#fff', border: '1px solid #fff',
-        borderRadius: '6px', padding: '4px 10px', cursor: 'pointer', font: 'inherit'
-      });
-      clear.addEventListener('click', () => {
+      const small = (text, title, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = text;
+        b.title = title;
+        Object.assign(b.style, {
+          background: 'transparent', color: '#fff', border: '1px solid #fff',
+          borderRadius: '6px', padding: '4px 10px', cursor: 'pointer', font: 'inherit'
+        });
+        b.addEventListener('click', fn);
+        bar.appendChild(b);
+        return b;
+      };
+
+      small('Clear all', 'Remove every filter', () => {
         FILTER_COLUMNS.forEach(c => { filters[c].clear(); ui[c].key = null; updateBtn(c); });
-        sendFilters();
+        refreshOptions();
+        applyAndRender();
       });
-      bar.appendChild(clear);
+      toggleBtn = small(tableHidden ? '\u25B8 Table' : '\u25BE Table', 'Show / hide the results table', () => {
+        tableHidden = !tableHidden;
+        toggleBtn.textContent = tableHidden ? '\u25B8 Table' : '\u25BE Table';
+        renderResults();
+      });
+      small('\u2B07 CSV', 'Download the filtered rows (all pages) as CSV', exportCsv);
+      small('\u21BB', 'Read all pages again (after a new search)', () => {
+        allowBar = true;
+        toWorker({ type: 'reload' });
+        toast('Reading all pages again...');
+      });
 
       countEl = document.createElement('span');
       countEl.style.marginLeft = 'auto';
       bar.appendChild(countEl);
 
-      // small credit badge (styled like the "Next Automatic Update In" box: light box, dark border, bold text, rounded bottom-left)
+      // small credit badge (styled like the "Next Automatic Update In" box)
       const credit = document.createElement('div');
       const ver = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '';
       credit.textContent = 'Made by Akshay (akparaks)';
@@ -740,9 +933,8 @@
       if (!listenersAdded) {
         listenersAdded = true;
         document.addEventListener('click', closeAllPanels);
-        window.addEventListener('resize', padBody);
+        window.addEventListener('resize', keepInView);
       }
-      padBody();
     }
 
     function renderOptions(col, counts) {
@@ -764,7 +956,7 @@
         cb.addEventListener('change', () => {
           cb.checked ? filters[col].add(v) : filters[col].delete(v);
           updateBtn(col);
-          sendFilters();
+          applyAndRender();
         });
         const txt = document.createElement('span');
         txt.textContent = (v === '' ? '(blank)' : v) + ' (' + counts.get(v) + ')';

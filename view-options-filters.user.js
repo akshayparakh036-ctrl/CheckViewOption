@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      4.0
+// @version      4.1
 // @description  ONE script: purple dot sets the table columns, reads ALL pages of the table and gives a floating filter panel + combined results table. Includes a forced self-update watchdog.
 // @match        https://logistics.amazon.co.uk/*
 // @match        https://logistics.azon.co.uk/*
@@ -12,8 +12,8 @@
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
 // @connect      raw.githubusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.0
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.1
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.1
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
@@ -508,6 +508,203 @@
   }
 
   /* =====================================================================
+   *  NEW-TAB VIEWER  (all collected rows + the filter header bar)
+   *  Self-contained on purpose: it is also serialised into the new tab with
+   *  function.toString(), so it must not use any variable from outside.
+   * ===================================================================== */
+  function buildViewer(win, data) {
+    const doc = win.document;
+    const clean = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    const norm = s => clean(s).toLowerCase();
+    const H = data.headers, ROWS = data.rows, FC = data.filterColumns;
+    const LIMIT = 5000;
+    const colIdx = {}, filters = {}, ui = {};
+    FC.forEach(c => {
+      colIdx[c] = H.findIndex(h => norm(h) === norm(c));
+      filters[c] = new Set((data.filters && data.filters[c]) || []);
+    });
+    const val = (r, c) => (r[colIdx[c]] == null ? '' : String(r[colIdx[c]]));
+
+    doc.title = 'Dwell results (' + ROWS.length + ' rows)';
+    doc.body.textContent = '';
+    const style = doc.createElement('style');
+    style.textContent = [
+      'html,body{margin:0;background:#f6f3fb;font:13px Arial,sans-serif;color:#111}',
+      '#tm-bar{position:sticky;top:0;z-index:20;background:#2d1b4e;color:#fff;padding:8px 14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,.4)}',
+      '#tm-bar button{font:inherit;cursor:pointer;border-radius:6px;padding:5px 12px;color:#fff;background:#4b2c82;border:1px solid #8a2be2}',
+      '#tm-bar button.on{background:#8a2be2}',
+      '#tm-bar button.ghost{background:transparent;border-color:#fff}',
+      '.dd{position:relative}',
+      '.panel{display:none;position:absolute;top:100%;left:0;margin-top:4px;background:#fff;color:#222;border:1px solid #bbb;border-radius:6px;box-shadow:0 4px 14px rgba(0,0,0,.3);min-width:220px;z-index:30}',
+      '.panel input[type=text]{width:calc(100% - 12px);margin:6px;padding:4px 6px;border:1px solid #ccc;border-radius:4px;font:inherit;box-sizing:border-box}',
+      '.list{max-height:320px;overflow:auto;padding:0 6px 6px}',
+      '.list label{display:flex;gap:6px;align-items:center;padding:3px 2px;cursor:pointer}',
+      '.credit{background:#f4f4f4;color:#111;border:1px solid #555;border-radius:2px 2px 2px 12px;padding:2px 9px 2px 8px;font:bold 11px Arial,sans-serif;white-space:nowrap}',
+      '#tm-count{margin-left:auto}',
+      '#tm-wrap{padding:0 0 24px}',
+      'table{border-collapse:collapse;width:100%;background:#fff;font:12px Arial,sans-serif}',
+      'th{position:sticky;top:var(--barh,48px);z-index:10;background:#ece6f7;color:#2d1b4e;text-align:left;padding:6px 10px;border-bottom:2px solid #8a2be2;white-space:nowrap}',
+      'td{padding:4px 10px;border-bottom:1px solid #e6e6e6;white-space:nowrap}',
+      'tr:nth-child(even) td{background:#faf8fe}',
+      '.note{padding:10px 14px;color:#555}'
+    ].join('\n');
+    doc.head.appendChild(style);
+
+    const root = doc.createElement('div');
+    root.id = 'tm-viewer-root';
+    doc.body.appendChild(root);
+    const bar = doc.createElement('div');
+    bar.id = 'tm-bar';
+    root.appendChild(bar);
+    const wrap = doc.createElement('div');
+    wrap.id = 'tm-wrap';
+    root.appendChild(wrap);
+
+    const title = doc.createElement('strong');
+    title.textContent = '\u2630 Filters';
+    bar.appendChild(title);
+
+    const closeAll = () => FC.forEach(c => { if (ui[c]) ui[c].panel.style.display = 'none'; });
+    const updateBtn = c => {
+      const n = filters[c].size;
+      ui[c].btn.textContent = c + (n ? ' (' + n + ')' : '') + ' \u25BE';
+      ui[c].btn.className = n ? 'on' : '';
+    };
+
+    let countEl, filtered = ROWS;
+    function renderTable() {
+      wrap.textContent = '';
+      const table = doc.createElement('table');
+      const thead = doc.createElement('thead');
+      const hr = doc.createElement('tr');
+      H.forEach(h => { const th = doc.createElement('th'); th.textContent = h; hr.appendChild(th); });
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tbody = doc.createElement('tbody');
+      filtered.slice(0, LIMIT).forEach(r => {
+        const tr = doc.createElement('tr');
+        H.forEach((h, k) => { const td = doc.createElement('td'); td.textContent = r[k] == null ? '' : String(r[k]); tr.appendChild(td); });
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      const note = doc.createElement('div');
+      note.className = 'note';
+      if (!filtered.length) note.textContent = 'No rows match these filters.';
+      else if (filtered.length > LIMIT) note.textContent = 'Showing the first ' + LIMIT + ' of ' + filtered.length + ' rows. Use the CSV button to get all of them.';
+      if (note.textContent) wrap.appendChild(note);
+    }
+    function apply() {
+      const act = FC.filter(c => colIdx[c] >= 0 && filters[c].size);
+      filtered = ROWS.filter(r => act.every(c => filters[c].has(val(r, c))));
+      countEl.textContent = 'Showing ' + filtered.length + ' / ' + ROWS.length + ' rows (' + data.pages +
+        ' page' + (data.pages === 1 ? '' : 's') + (data.complete ? '' : ', partial') + ')';
+      renderTable();
+    }
+
+    FC.forEach(c => {
+      if (colIdx[c] < 0) return;
+      const dd = doc.createElement('div');
+      dd.className = 'dd';
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      const panel = doc.createElement('div');
+      panel.className = 'panel';
+      const search = doc.createElement('input');
+      search.type = 'text';
+      search.placeholder = 'Search...';
+      const list = doc.createElement('div');
+      list.className = 'list';
+      panel.appendChild(search);
+      panel.appendChild(list);
+      dd.appendChild(btn);
+      dd.appendChild(panel);
+      bar.appendChild(dd);
+
+      const counts = new Map();
+      ROWS.forEach(r => { const v = val(r, c); counts.set(v, (counts.get(v) || 0) + 1); });
+      [...counts.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).forEach(v => {
+        const lab = doc.createElement('label');
+        const cb = doc.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = filters[c].has(v);
+        cb.addEventListener('change', () => {
+          if (cb.checked) filters[c].add(v); else filters[c].delete(v);
+          updateBtn(c);
+          apply();
+        });
+        const span = doc.createElement('span');
+        span.textContent = (v === '' ? '(blank)' : v) + ' (' + counts.get(v) + ')';
+        lab.appendChild(cb);
+        lab.appendChild(span);
+        list.appendChild(lab);
+      });
+      search.addEventListener('input', () => {
+        const q = norm(search.value);
+        [...list.children].forEach(li => { li.style.display = norm(li.textContent).indexOf(q) >= 0 ? '' : 'none'; });
+      });
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        const open = panel.style.display === 'block';
+        closeAll();
+        if (!open) {
+          panel.style.display = 'block';
+          panel.style.left = '0'; panel.style.right = 'auto';
+          if (panel.getBoundingClientRect().right > win.innerWidth - 8) { panel.style.left = 'auto'; panel.style.right = '0'; }
+          search.focus();
+        }
+      });
+      panel.addEventListener('click', e => e.stopPropagation());
+      ui[c] = { btn, panel };
+      updateBtn(c);
+    });
+    doc.addEventListener('click', closeAll);
+
+    const mk = (text, fn) => {
+      const b = doc.createElement('button');
+      b.type = 'button';
+      b.className = 'ghost';
+      b.textContent = text;
+      b.addEventListener('click', fn);
+      bar.appendChild(b);
+      return b;
+    };
+    mk('Clear all', () => {
+      FC.forEach(c => {
+        filters[c].clear();
+        if (ui[c]) { updateBtn(c); ui[c].panel.querySelectorAll('input[type=checkbox]').forEach(cb => { cb.checked = false; }); }
+      });
+      apply();
+    });
+    mk('\u2B07 CSV', () => {
+      const q = v => (/[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
+      const lines = [H.map(q).join(',')].concat(filtered.map(r => H.map((h, k) => q(r[k] == null ? '' : String(r[k]))).join(',')));
+      const blob = new win.Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+      const url = win.URL.createObjectURL(blob);
+      const a = doc.createElement('a');
+      a.href = url;
+      a.download = 'dwell_filtered.csv';
+      doc.body.appendChild(a);
+      a.click();
+      a.remove();
+      win.setTimeout(() => win.URL.revokeObjectURL(url), 1000);
+    });
+
+    countEl = doc.createElement('span');
+    countEl.id = 'tm-count';
+    bar.appendChild(countEl);
+    const credit = doc.createElement('div');
+    credit.className = 'credit';
+    credit.textContent = 'Made by Akshay (akparaks)';
+    bar.appendChild(credit);
+
+    const setBarH = () => root.style.setProperty('--barh', bar.offsetHeight + 'px');
+    win.addEventListener('resize', setBarH);
+    apply();
+    setBarH();
+  }
+
+  /* =====================================================================
    *  TOP  (main page: purple dot, toast, floating filter panel + results)
    * ===================================================================== */
   function topUI() {
@@ -715,6 +912,27 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
+    // Opens a new tab with ALL collected rows + the filter header bar.
+    function openViewer() {
+      if (!dataset) { toast('Nothing loaded yet. Click the purple dot first.'); return; }
+      const payload = {
+        headers: dataset.headers, rows: dataset.rows, pages: dataset.pages, complete: dataset.complete,
+        filterColumns: FILTER_COLUMNS,
+        filters: FILTER_COLUMNS.reduce((o, c) => { o[c] = [...filters[c]]; return o; }, {})
+      };
+      const json = JSON.stringify(payload).replace(/</g, '\\u003c');
+      const html = '<!doctype html><html><head><meta charset="utf-8"><title>Dwell results</title></head><body>' +
+        '<script>(' + buildViewer.toString() + ')(window,' + json + ');<' + '/script></body></html>';
+      const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
+      const w = window.open(url, '_blank');
+      if (!w) { toast('The browser blocked the new tab. Allow pop-ups for this site, then try again.', 8000); return; }
+      // If the site's security rules blocked the script inside the new tab, build the page from here instead.
+      setTimeout(() => {
+        try { if (!w.closed && !w.document.getElementById('tm-viewer-root')) buildViewer(w, payload); } catch (e) { /* ignore */ }
+      }, 1500);
+      setTimeout(() => URL.revokeObjectURL(url), 120000);
+    }
+
     /* ---- panel ---- */
     function closeBar() {
       allowBar = false;
@@ -895,6 +1113,7 @@
         renderResults();
       });
       small('\u2B07 CSV', 'Download the filtered rows (all pages) as CSV', exportCsv);
+      small('\u2197 New tab', 'Open all results + filters in a new tab', openViewer);
       small('\u21BB', 'Read all pages again (after a new search)', () => {
         allowBar = true;
         toWorker({ type: 'reload' });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dwell Board - Dot + Header Filters (main page)
 // @namespace    https://tampermonkey.net/
-// @version      4.2
+// @version      4.5
 // @description  ONE script: purple dot sets the table columns, reads ALL pages of the table and gives a floating filter panel + combined results table. Includes a forced self-update watchdog.
 // @match        https://logistics.amazon.co.uk/*
 // @match        https://logistics.azon.co.uk/*
@@ -11,9 +11,12 @@
 // @grant        GM_openInTab
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_addValueChangeListener
 // @connect      raw.githubusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.2
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.2
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.5
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/CheckViewOption/refs/heads/main/view-options-filters.user.js?v=4.5
 // @author       Akshay(akparaks)
 // @run-at       document-idle
 // ==/UserScript==
@@ -40,13 +43,15 @@
   const MAX_PAGES = 500;                              // safety limit while reading pages
   const RENDER_LIMIT = 1000;                          // max rows drawn in the results table (CSV has all)
 
-  const IS_TOP = window === window.top && isTopHost(location.hostname);
+  // The results tab is the dwell site opened with #tm-results; the script turns that page into the results viewer.
+  const IS_VIEWER = window === window.top && isTopHost(location.hostname) && location.hash === '#tm-results';
+  const IS_TOP = window === window.top && isTopHost(location.hostname) && !IS_VIEWER;
   const parentOrigin = (location.ancestorOrigins && location.ancestorOrigins[0]) || '';
   const IS_WORKER = window !== window.top && !isTopHost(location.hostname) &&
     (isFrameHost(location.hostname) ||
       isTopHost(hostOf(parentOrigin)) ||
       isTopHost(hostOf(document.referrer)));
-  if (!IS_TOP && !IS_WORKER) return;   // every other site / frame: do nothing
+  if (!IS_TOP && !IS_WORKER && !IS_VIEWER) return;   // every other site / frame: do nothing
 
   /* ---------------- UPDATE WATCHDOG (main page only, so it runs once) ---------------- */
   // Raw GitHub URL of this script (same as @downloadURL, without ?v=...)
@@ -153,7 +158,7 @@
     return out;
   }
 
-  if (IS_WORKER) worker(); else topUI();
+  if (IS_VIEWER) viewerMode(); else if (IS_WORKER) worker(); else topUI();
 
   /* =====================================================================
    *  WORKER  (runs inside the table iframe: no UI, does all DOM work)
@@ -509,10 +514,9 @@
 
   /* =====================================================================
    *  NEW-TAB VIEWER  (all collected rows + the filter header bar)
-   *  Self-contained on purpose: it is also serialised into the new tab with
-   *  function.toString(), so it must not use any variable from outside.
+   *  Draws the page into the given window; hooks.onFilters(filters) is called when a filter changes.
    * ===================================================================== */
-  function buildViewer(win, data) {
+  function buildViewer(win, data, hooks) {
     const doc = win.document;
     const clean = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
     const norm = s => clean(s).toLowerCase();
@@ -524,6 +528,9 @@
       filters[c] = new Set((data.filters && data.filters[c]) || []);
     });
     const val = (r, c) => (r[colIdx[c]] == null ? '' : String(r[colIdx[c]]));
+    const notify = () => {
+      if (hooks && hooks.onFilters) hooks.onFilters(FC.reduce((o, c) => { o[c] = [...filters[c]]; return o; }, {}));
+    };
 
     doc.title = 'Dwell results (' + ROWS.length + ' rows)';
     doc.body.textContent = '';
@@ -534,6 +541,7 @@
       '#tm-bar button{font:inherit;cursor:pointer;border-radius:6px;padding:5px 12px;color:#fff;background:#4b2c82;border:1px solid #8a2be2}',
       '#tm-bar button.on{background:#8a2be2}',
       '#tm-bar button.ghost{background:transparent;border-color:#fff}',
+      '#tm-bar button.print{background:#ffc107;color:#1b1b1b;border-color:#fff;font-weight:bold;font-size:15px;padding:3px 12px;box-shadow:0 0 0 3px rgba(255,193,7,.45)}',
       '.dd{position:relative}',
       '.panel{display:none;position:absolute;top:100%;left:0;margin-top:4px;background:#fff;color:#222;border:1px solid #bbb;border-radius:6px;box-shadow:0 4px 14px rgba(0,0,0,.3);min-width:220px;z-index:30}',
       '.panel input[type=text]{width:calc(100% - 12px);margin:6px;padding:4px 6px;border:1px solid #ccc;border-radius:4px;font:inherit;box-sizing:border-box}',
@@ -548,7 +556,7 @@
       'tr:nth-child(even) td{background:#faf8fe}',
       '.note{padding:10px 14px;color:#555}',
       '#tm-printhead{display:none}',
-      '@media print{#tm-bar{display:none !important}#tm-printhead{display:block;padding:0 0 8px;font:12px Arial,sans-serif;color:#000}html,body{background:#fff}th{position:static !important;background:#eee !important}table{font-size:10px}td,th{white-space:normal !important;padding:3px 6px}thead{display:table-header-group}tr{page-break-inside:avoid}tr:nth-child(even) td{background:#fff !important}.note{display:none}@page{size:landscape;margin:10mm}}'
+      '@media print{#tm-bar,.credit{display:none !important}#tm-printhead{display:block;padding:0 0 8px;font:12px Arial,sans-serif;color:#000}html,body{background:#fff}th{position:static !important;background:#eee !important}table{font-size:10px}td,th{white-space:normal !important;padding:3px 6px}thead{display:table-header-group}tr{page-break-inside:avoid}tr:nth-child(even) td{background:#fff !important}.note{display:none}@page{size:landscape;margin:10mm}}'
     ].join('\n');
     doc.head.appendChild(style);
 
@@ -637,6 +645,7 @@
           if (cb.checked) filters[c].add(v); else filters[c].delete(v);
           updateBtn(c);
           apply();
+          notify();
         });
         const span = doc.createElement('span');
         span.textContent = (v === '' ? '(blank)' : v) + ' (' + counts.get(v) + ')';
@@ -680,6 +689,7 @@
         if (ui[c]) { updateBtn(c); ui[c].panel.querySelectorAll('input[type=checkbox]').forEach(cb => { cb.checked = false; }); }
       });
       apply();
+      notify();
     });
     mk('\u2B07 CSV', () => {
       const q = v => (/[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
@@ -706,6 +716,7 @@
       win.setTimeout(() => { try { win.focus(); win.print(); } catch (e) { /* ignore */ } }, 150);
     }
     const printBtn = mk('\uD83D\uDDA8', doPrint);
+    printBtn.className = 'print';
     printBtn.title = 'Print all rows that match the filters';
 
     countEl = doc.createElement('span');
@@ -720,9 +731,51 @@
     win.addEventListener('resize', setBarH);
     apply();
     setBarH();
-    // tell the main page this tab is alive (lets it know the automatic tab was not blocked)
-    try { const bc = new win.BroadcastChannel('tm-viewer-hello'); bc.postMessage('ready'); win.setTimeout(() => bc.close(), 1500); } catch (e) { /* ignore */ }
     if (data.autoPrint) win.setTimeout(doPrint, 400);
+  }
+
+  /* =====================================================================
+   *  VIEWER MODE  (the new tab: the dwell site opened with #tm-results)
+   *  The main page stores the data with GM_setValue; this tab reads it, replaces the
+   *  site's page with the results viewer and keeps a heartbeat so the main page knows it is open.
+   * ===================================================================== */
+  function viewerMode() {
+    const KEY = 'tm_payload', PING = 'tm_viewer_ping', STATE = 'tm_viewer_state';
+    let observer = null;
+    const render = () => {
+      let data = null;
+      try { data = JSON.parse(GM_getValue(KEY, '') || 'null'); } catch (e) { data = null; }
+      if (observer) observer.disconnect();
+      document.open();
+      document.write('<!doctype html><html><head><meta charset="utf-8"><title>Dwell results</title></head><body></body></html>');
+      document.close();
+      if (!data) {
+        document.body.textContent = 'No results loaded yet. Go back to the dwell page and click the purple dot.';
+        return;
+      }
+      try {
+        const st = JSON.parse(GM_getValue(STATE, '') || 'null');
+        if (st && st.id === data.id && st.filters) data.filters = st.filters;
+      } catch (e) { /* ignore */ }
+      buildViewer(window, data, {
+        onFilters: f => { try { GM_setValue(STATE, JSON.stringify({ id: data.id, filters: f })); } catch (e) { /* ignore */ } }
+      });
+      // the site's own scripts may still add things to the page after we replaced it: remove them
+      observer = new MutationObserver(muts => {
+        muts.forEach(m => m.addedNodes.forEach(n => {
+          if (n.parentNode === document.body && n.id !== 'tm-viewer-root') n.remove();
+        }));
+      });
+      observer.observe(document.body, { childList: true });
+    };
+    render();
+    if (typeof GM_addValueChangeListener === 'function') {
+      GM_addValueChangeListener(KEY, (name, oldV, newV, remote) => { if (remote) render(); });
+    }
+    const ping = () => { try { GM_setValue(PING, Date.now()); } catch (e) { /* ignore */ } };
+    ping();
+    setInterval(ping, 2000);
+    window.addEventListener('beforeunload', () => { try { GM_setValue(PING, 0); } catch (e) { /* ignore */ } });
   }
 
   /* =====================================================================
@@ -759,6 +812,13 @@
     let autoTab = true;          // open the results tab automatically when loading finishes
     try { autoTab = localStorage.getItem('tmAutoTab') !== '0'; } catch (e) { /* ignore */ }
     uiToast = toast;             // lets the update watchdog show messages
+
+    // Hide our panel (with the credit badge), the dot and the messages while the browser prints this page.
+    const hideForPrint = on => {
+      [uiHost, host].forEach(h => { if (h) h.style.setProperty('display', on ? 'none' : 'block', 'important'); });
+    };
+    window.addEventListener('beforeprint', () => hideForPrint(true));
+    window.addEventListener('afterprint', () => hideForPrint(false));
 
     function setPos(l, t) {                     // used once the panel has been dragged
       host.style.setProperty('left', l + 'px', 'important');
@@ -936,45 +996,44 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
-    // Opens (or re-uses) a tab with ALL collected rows + the filter header bar.
+    // Opens a tab with ALL collected rows + the filter header bar.
+    // The data goes through GM_setValue; Tampermonkey opens an ordinary page of this site (#tm-results),
+    // which is not affected by the pop-up blocker, and the script turns that page into the viewer.
     // opts.print = also open the print dialog; opts.auto = opened automatically after loading.
     function openViewer(opts) {
       opts = opts || {};
       if (!dataset) { toast('Nothing loaded yet. Click the purple dot first.'); return; }
       const payload = {
+        id: Date.now(),
         headers: dataset.headers, rows: dataset.rows, pages: dataset.pages, complete: dataset.complete,
         filterColumns: FILTER_COLUMNS, autoPrint: !!opts.print,
         filters: FILTER_COLUMNS.reduce((o, c) => { o[c] = [...filters[c]]; return o; }, {})
       };
-      const json = JSON.stringify(payload).replace(/</g, '\\u003c');
-      const html = '<!doctype html><html><head><meta charset="utf-8"><title>Dwell results</title></head><body>' +
-        '<script>(' + buildViewer.toString() + ')(window,' + json + ');<' + '/script></body></html>';
-      const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
-
-      let seen = false, bc = null;
-      try { bc = new BroadcastChannel('tm-viewer-hello'); bc.onmessage = () => { seen = true; }; } catch (e) { /* ignore */ }
-
-      let w = null;
-      try { w = window.open(url, 'tm_dwell_results'); } catch (e) { /* ignore */ }
-      if (!w && typeof GM_openInTab === 'function') {       // pop-up blocker: let Tampermonkey open it instead
-        try { GM_openInTab(url, { active: true }); } catch (e) { /* ignore */ }
+      try {
+        GM_setValue('tm_payload', JSON.stringify(payload));
+      } catch (e) {
+        toast('Could not hand the results to the new tab: ' + e.message, 8000);
+        return;
       }
-
+      const lastPing = () => Number(GM_getValue('tm_viewer_ping', 0)) || 0;
+      if (opts.auto && Date.now() - lastPing() < 75000) {     // a results tab is already open: it updates itself
+        toast('Results updated in the open results tab.', 4000);
+        return;
+      }
+      const viewerUrl = location.origin + '/station/dashboard/dwell#tm-results';
+      const t0 = Date.now();
+      let opened = false;
+      if (typeof GM_openInTab === 'function') {
+        try { GM_openInTab(viewerUrl, { active: true, insert: true }); opened = true; } catch (e) { opened = false; }
+      }
+      if (!opened) { try { opened = !!window.open(viewerUrl, '_blank'); } catch (e) { opened = false; } }
       setTimeout(() => {
-        // If the site's security rules blocked the script inside the new tab, build the page from here instead.
-        if (w && !w.closed) {
-          try { if (!w.document.getElementById('tm-viewer-root')) { buildViewer(w, payload); seen = true; } } catch (e) { /* ignore */ }
-        }
-      }, 1500);
-      setTimeout(() => {
-        if (!seen && !w) {
+        if (lastPing() < t0) {
           toast(opts.auto
-            ? 'The browser blocked the automatic new tab. Click "\u2197 New tab" once, or allow pop-ups for this site (icon in the address bar) to make it automatic.'
-            : 'The browser blocked the new tab. Allow pop-ups for this site, then try again.', 12000);
+            ? 'The results tab did not open automatically. Click "\u2197 New tab" once, or allow pop-ups for this site.'
+            : 'The new tab did not open. Allow pop-ups for this site and try again.', 12000);
         }
-        if (bc) bc.close();
-      }, 3200);
-      setTimeout(() => URL.revokeObjectURL(url), 120000);
+      }, 12000);
     }
 
     /* ---- panel ---- */
@@ -1158,7 +1217,11 @@
       });
       small('\u2B07 CSV', 'Download the filtered rows (all pages) as CSV', exportCsv);
       small('\u2197 New tab', 'Open all results + filters in a new tab', () => openViewer());
-      small('\uD83D\uDDA8', 'Print all rows that match the filters', () => openViewer({ print: true }));
+      const printBtn = small('\uD83D\uDDA8', 'Print all rows that match the filters', () => openViewer({ print: true }));
+      Object.assign(printBtn.style, {      // the only highlighted button, so it is easy to spot
+        background: '#ffc107', color: '#1b1b1b', borderColor: '#fff', fontWeight: 'bold',
+        fontSize: '15px', padding: '2px 11px', boxShadow: '0 0 0 3px rgba(255,193,7,.45)'
+      });
       const autoLabel = () => '\u2197 Auto: ' + (autoTab ? 'on' : 'off');
       const autoBtn = small(autoLabel(), 'Open the results tab automatically when all pages are loaded', () => {
         autoTab = !autoTab;
